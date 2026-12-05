@@ -225,13 +225,8 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // Pipeline structure
 // ---------------------------------------------------------------------------
 
-// Number of slots in the event / arrival ring.  Two slots is sufficient:
-// lockstep guarantees the two GPUs are at most one AR (or chunk) apart, so
-// slot[N%2] is always safe to reuse -- peer has already consumed slot[N%2]
-// from AR N-2 by the time we get to AR N.  acquire_slot's
-// cudaEventSynchronize on ev.ker for both devices makes that consumption
-// explicit before we overwrite host_buf[slot] for the new AR.
 static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+static constexpr int GGML_CUDA_AR_POOL_SIZE_ASYNC = 8;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -308,14 +303,19 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
+    int      pool_size;
+    bool     async_chunks;
     uint64_t call_count;
+    uint64_t chunk_count;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
-    ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
+    cudaStream_t             recv_streams[GGML_CUDA_MAX_DEVICES];
+    cudaStream_t             chunk_streams[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE_ASYNC];
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
     // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
@@ -362,8 +362,8 @@ struct ggml_cuda_ar_slot_info {
 };
 
 static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p) {
-    const int  slot        = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
-    const bool pool_lapped = p->call_count >= GGML_CUDA_AR_POOL_SIZE;
+    const int  slot        = static_cast<int>(p->call_count % p->pool_size);
+    const bool pool_lapped = p->call_count >= static_cast<uint64_t>(p->pool_size);
     p->call_count++;
 
     if (pool_lapped) {
@@ -374,6 +374,30 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     }
 
     return { slot, (int) p->call_count };
+}
+
+static void ggml_cuda_ar_sync_chunks(const ggml_cuda_ar_pipeline * p) {
+    for (int i = 0; i < p->n_devices; ++i) {
+        if (p->chunk_streams[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaStreamSynchronize(p->chunk_streams[i]));
+        }
+    }
+}
+
+static void ggml_cuda_ar_set_chunk_streams(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends) {
+    cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+    bool changed = false;
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(ctx->device == p->devices[i]);
+        streams[i] = ctx->stream();
+        changed |= streams[i] != p->chunk_streams[i];
+    }
+    if (changed) {
+        ggml_cuda_ar_sync_chunks(p);
+        std::copy_n(streams, p->n_devices, p->chunk_streams);
+    }
 }
 
 // Per-AR copy-engine chunk size: env-var override if set, else heuristic
@@ -419,6 +443,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 
     auto * p = new ggml_cuda_ar_pipeline{};
     p->n_devices        = n_devices;
+    p->async_chunks     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_ASYNC_CHUNKS", 0) != 0;
+    p->pool_size        = p->async_chunks ? GGML_CUDA_AR_POOL_SIZE_ASYNC : GGML_CUDA_AR_POOL_SIZE;
+    const bool split_copy_streams = ggml_cuda_ar_env_u64("GGML_CUDA_AR_SPLIT_COPY_STREAMS", 0) != 0;
     p->copy_bytes       = GGML_CUDA_AR_COPY_MAX_BYTES;
     p->copy_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD", GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT);
     // 0 = use the per-call heuristic (default).  Non-zero env value forces a
@@ -450,7 +477,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
         p->streams[i] = stream;
 
-        for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+        if (split_copy_streams && cudaStreamCreateWithFlags(&p->recv_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: cudaStreamCreateWithFlags failed for the receive stream on device %d\n", __func__, p->devices[i]);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+
+        for (int s = 0; s < p->pool_size; ++s) {
             bool ok =
                 cudaEventCreateWithFlags(&p->ev_pool[i][s].app, cudaEventDisableTiming) == cudaSuccess &&
                 cudaEventCreateWithFlags(&p->ev_pool[i][s].h2d, cudaEventDisableTiming) == cudaSuccess &&
@@ -482,7 +515,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 
     // Arrival ring: cache-line padded so each GPU's int is on its own line.
     const size_t arrival_bytes =
-        (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
+        (size_t)p->pool_size * n_devices *
         GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
     if (p->arrival.alloc(arrival_bytes) != cudaSuccess) {
         GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
@@ -502,7 +535,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
     p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
-    const size_t host_buf_total = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t host_buf_total = (size_t) p->pool_size * p->buf_bytes;
     for (size_t i = 0; i < n_devices; ++i) {
         if (p->host_buf[i].alloc(host_buf_total) != cudaSuccess) {
             GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
@@ -545,10 +578,17 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     }
 
     // Drain all in-flight kernels before tearing down resources.
+    ggml_cuda_ar_sync_chunks(p);
     for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
         if (p->streams[i]) {
-            ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
+        }
+        if (p->recv_streams[i]) {
+            CUDA_CHECK(cudaStreamSynchronize(p->recv_streams[i]));
+        }
+        if (p->dev_tmp_kernel_done_valid) {
+            CUDA_CHECK(cudaEventSynchronize(p->dev_tmp_kernel_done[i]));
         }
     }
 
@@ -560,7 +600,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
         }
         ggml_cuda_set_device(p->devices[i]);
-        for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+        for (int s = 0; s < p->pool_size; ++s) {
             if (p->ev_pool[i][s].app) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].app)); }
             for (int c = 0; c < GGML_CUDA_AR_COPY_MAX_CHUNKS; ++c) {
                 if (p->ev_pool[i][s].cpy[c]) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].cpy[c])); }
@@ -579,6 +619,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         if (p->streams[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaStreamDestroy(p->streams[i]));
+        }
+        if (p->recv_streams[i]) {
+            CUDA_CHECK(cudaStreamDestroy(p->recv_streams[i]));
         }
     }
     p->arrival.free();
@@ -660,12 +703,13 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     for (int i = 0; i < 2; ++i) {
         const int peer = 1 - i;
         ggml_cuda_set_device(p->devices[i]);
+        const cudaStream_t recv_stream = p->recv_streams[i] ? p->recv_streams[i] : p->streams[i];
 
         // Wait for the previous AR's add_kernel (on the compute stream) to
         // finish reading dev_tmp before our H2D overwrites it.  No-op on the
         // first copy_impl call.
         if (p->dev_tmp_kernel_done_valid) {
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
+            CUDA_CHECK(cudaStreamWaitEvent(recv_stream, p->dev_tmp_kernel_done[i]));
         }
 
         for (size_t c = 0; c < copy_chunks; ++c) {
@@ -673,19 +717,19 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
             const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
                 (nbytes - offset) : chunk_bytes;
 
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
+            CUDA_CHECK(cudaStreamWaitEvent(recv_stream, p->ev_pool[peer][slot].cpy[c]));
             CUDA_CHECK(cudaMemcpyAsync(
                 p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,
-                cudaMemcpyHostToDevice, p->streams[i]));
+                cudaMemcpyHostToDevice, recv_stream));
         }
 
         // Mark our reads of host_large[peer] complete so peer's next AR can
         // safely overwrite it.
-        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams[i]));
+        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], recv_stream));
 
         // Hand off from AR stream (copy engine) to compute stream: compute
         // stream waits for all H2Ds to finish, then runs the add_kernel.
-        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, recv_stream));
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
 
         const int block_size = 256;
@@ -895,14 +939,19 @@ bool ggml_cuda_ar_allreduce(
         // since AR is a barrier here, same-stream ordering subsumes any
         // cross-stream event handshake that the copy-engine path needs, and
         // skips the cross-stream scheduling overhead that was hurting the
-        // small-tensor (tg) latency on the AR-stream variant.  Only ev.ker is
-        // still recorded at end-of-AR for acquire_slot's pool-wraparound check.
+        // small-tensor (tg) latency on the AR-stream variant.
+        if (p->async_chunks) {
+            ggml_cuda_ar_set_chunk_streams(p, backends);
+        }
         for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += (int64_t) max_chunk_elems) {
             const size_t remaining_elems = (size_t) (ne - chunk_start);
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+            // The peer must finish chunk k before signalling k+1, so k+2 can reuse k's staging slot.
+            const uint64_t chunk = p->async_chunks ? p->chunk_count++ : 0;
+            const auto [slot, token] = p->async_chunks ?
+                ggml_cuda_ar_slot_info{ int(chunk % p->pool_size), int(chunk + 1) } : ggml_cuda_ar_acquire_slot(p);
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             for (int i = 0; i < n; ++i) {
@@ -910,7 +959,7 @@ bool ggml_cuda_ar_allreduce(
                 ggml_cuda_set_device(p->devices[i]);
                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
                 GGML_ASSERT(cuda_ctx->device == p->devices[i]);
-                cudaStream_t stream = cuda_ctx->stream();
+                cudaStream_t stream = p->async_chunks ? p->chunk_streams[i] : cuda_ctx->stream();
 
                 char * data = static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size;
 
@@ -947,7 +996,7 @@ bool ggml_cuda_ar_allreduce(
 #undef LAUNCH_AR_KERNEL
                 CUDA_CHECK(cudaGetLastError());
 
-                if (last_chunk) {
+                if (!p->async_chunks && last_chunk) {
                     CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
                 }
             }

@@ -1059,6 +1059,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
         const float * tensor_split = ud->model->tensor_split();
+        static const bool tensor_split_ffn_only = getenv("LLAMA_TENSOR_SPLIT_FFN_ONLY") != nullptr;
+        if (tensor_split_ffn_only && ud->model->arch == LLM_ARCH_QWEN35 && ud->n_devices == 2) {
+            const bool is_ffn =
+                std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight);
+            if (!is_ffn) {
+                tensor_split = nullptr;
+            }
+        }
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {

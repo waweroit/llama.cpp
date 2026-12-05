@@ -287,7 +287,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -313,6 +313,9 @@ Use exactly one of these options:
 --spec-draft-n-ubatch                   N
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
+--spec-draft-n-min-adaptive             N
+                                        minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT)
@@ -435,6 +438,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
+| `draft-mtp-adaptive` | Use MTP heads from the main model with an adaptive draft depth that tracks the current acceptance rate |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
@@ -450,6 +454,17 @@ Specifies a comma-separated list of speculative decoding types to use.
 ```bash
 ./llama-server [...] --spec-type ngram-mod,ngram-map-k4v
 ```
+
+### Experimental adaptive MTP with depths 2 and 4
+
+Use `--spec-type draft-mtp-adaptive --spec-draft-n-min-adaptive 2 --spec-draft-n-max 4`
+and set `LLAMA_MTP_ADAPTIVE_2_4=2` to switch between depths 2 and 4 in blocks.
+Each request starts at depth 2 for 24 draft rounds, then tries depth 4 for 16 rounds.
+It keeps depth 4 for another block if the target accepted at least 0.5 extra tokens
+per measured round on average, with at least four measurements.
+
+Set `LLAMA_MTP_ADAPTIVE_2_4=1` to probe depth 4 every fourth round while using depth 2.
+`draft-mtp-adaptive` uses its standard depth controller when the variable is unset.
 
 ### `--spec-ngram-*-size-n N`
 
