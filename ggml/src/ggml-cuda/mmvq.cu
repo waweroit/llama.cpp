@@ -1326,7 +1326,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
+            // Group aligned dense K-quant rows to reuse activation loads on GA10x.
+            const bool group_ampere_rows =
+                cc == GGML_CUDA_CC_AMPERE_GA10X && table_id == MMVQ_PARAMETERS_GENERIC && !has_ids && !fusion.shared_up &&
+                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+                nrows_x % calc_nwarps(type, c_ncols_dst, table_id) == 0;
+
+            if (should_use_small_k(c_ncols_dst) || group_ampere_rows) {
                 launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {
                 launch(std::false_type{}, std::true_type{});
